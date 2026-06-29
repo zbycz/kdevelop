@@ -695,6 +695,137 @@ private Q_SLOTS:
         QCOMPARE(repository.m_firstBucketForHash[clashValue], 1);
         QCOMPARE(repository.m_firstBucketForHash[nextBucketHashSize + clashValue], 0);
     }
+
+    void testMonsterReuse(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("ordering"), &mutex);
+
+
+        TestItemPtr monsterItem1(
+            createItem(1, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster1 = repository.index(TestItemRequest(*monsterItem1));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster1);
+        QCOMPARE_EQ(bucket, 1);
+        }
+
+
+        TestItemPtr item(createItem(2, 30));
+        auto index1 = repository.index(TestItemRequest(*item));
+        {
+        auto [bucket, item ] = repository.parseIndex(index1);
+        QCOMPARE_EQ(bucket, 3);
+        }
+
+
+        TestItemPtr MonsterItem2(
+            createItem(3, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster2 = repository.index(TestItemRequest(*MonsterItem2));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster2);
+        QCOMPARE_EQ(bucket, 4);
+        }
+        QCOMPARE(repository.m_currentBucket, 4);
+
+        TestItemPtr MonsterItem3(
+            createItem(4, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster3 = repository.index(TestItemRequest(*MonsterItem3));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster3);
+        QCOMPARE_EQ(bucket, 6);
+        }
+
+        {
+        // Free space must contain buckets 1 and 2
+        const QList<BucketId> check = { 3, 1, 2, 8, 9};
+        repository.deleteItem(indexedMonster1);
+        QCOMPARE (repository.m_freeSpaceBuckets, check);
+        }
+        QCOMPARE(repository.m_currentBucket, 6);
+
+        // Check reuse of buckets 1 & 2
+        TestItemPtr item2(
+            createItem(6, ItemRepositoryBucketSize -30 ));
+        auto index2 = repository.index(TestItemRequest(*item2));
+        {
+        auto [bucket, item ] = repository.parseIndex(index2);
+        QCOMPARE_EQ(bucket, 1);
+        }
+        TestItemPtr item3(
+            createItem(7, ItemRepositoryBucketSize -30 ));
+        auto index3 = repository.index(TestItemRequest(*item3));
+        {
+        auto [bucket, item ] = repository.parseIndex(index3);
+        QCOMPARE_EQ(bucket, 2);
+        }
+
+        repository.deleteItem(indexedMonster2);
+        QCOMPARE(repository.m_currentBucket, 6);
+
+        repository.deleteItem(indexedMonster3);
+        QCOMPARE(repository.m_currentBucket, 4);
+    }
+
+    void testReuseWithClashes(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("ordering"), &mutex);
+
+        auto checkClashingBuckets = [&repository](int hash, QList<BucketId> buckets) -> bool {
+            // Check we've filled buckets with clashing items
+
+            // invert the meaning of the return value
+            return !repository.walkBucketChain(hash, [&](BucketId id, auto bucketPtr) -> bool {
+                if (buckets.front() != id)
+                    return true; // Early exit from walkBucketChain
+                buckets.pop_front();
+                return false;
+                // Default initialized bool is false, rely on that in walkBucketChain fall off. Means success
+            });
+        };
+
+        QList<unsigned int> clashing_items;
+        for (int i = 0; i < 6; ++i ){
+        TestItemPtr item1(
+            createItem(1, ItemRepositoryBucketSize / 2 - 30 - i ));
+        auto index = repository.index(TestItemRequest(*item1, true));
+        clashing_items << index;
+        }
+        QVERIFY(checkClashingBuckets(1, {1,2,3}));
+
+
+        TestItemPtr monsterItem1(
+            createItem(2, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster1 = repository.index(TestItemRequest(*monsterItem1, true));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster1);
+        QCOMPARE_EQ(bucket, 4);
+        }
+        QVERIFY(checkClashingBuckets(2, {4}));
+
+        for (int i = 0; i < 4; ++i){
+            repository.deleteItem(clashing_items[i]);
+        }
+        QVERIFY(repository.m_buckets[1]->isEmpty());
+        QVERIFY(repository.m_buckets[2]->isEmpty());
+        QCOMPARE_EQ(repository.m_firstBucketForHash[1], 3);
+        QVERIFY(checkClashingBuckets(1, {3}));
+
+        TestItemPtr monsterItem2(
+            createItem(2, ItemRepositoryBucketSize * 2 + 2 ));
+        auto indexedMonster2 = repository.index(TestItemRequest(*monsterItem2, true));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster2);
+        QCOMPARE_EQ(bucket, 1);
+        }
+
+        QVERIFY(checkClashingBuckets(2, {4, 1}));
+
+        repository.deleteItem(indexedMonster1);
+
+        QCOMPARE_EQ(repository.findIndex(*monsterItem2), indexedMonster2);
+        QVERIFY(checkClashingBuckets(2, {1}));
+    }
+
 };
 
 #include "test_itemrepository.moc"
