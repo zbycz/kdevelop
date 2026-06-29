@@ -117,6 +117,59 @@ private Q_SLOTS:
         }
     }
 
+    void testCanAllocate()
+    {
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("TestItemRepository"), &mutex);
+
+        Bucket bucket;
+        bucket.initialize(0);
+        TestItem* item = createItem(1, ItemRepositoryBucketSize / 2 - 2);
+        QVERIFY(bucket.isEmpty());
+        QVERIFY(bucket.canAllocateItem(item->itemSize()));
+        auto index1 = bucket.index(TestItemRequest(*item), item->itemSize());
+        QVERIFY(index1 > 0);
+
+        TestItem* item2 = createItem(2, ItemRepositoryBucketSize / 2 - 2);
+        QCOMPARE_GT(bucket.m_available, item2->itemSize()); // Check we'll insert into free space
+        QVERIFY(bucket.canAllocateItem(item2->itemSize()));
+        auto index2 = bucket.index(TestItemRequest(*item2), item2->itemSize());
+        QVERIFY(index2 > 0);
+
+        bucket.deleteItem(index1, item->hash(), repository);
+        QVERIFY(!bucket.isEmpty());
+
+        TestItem* item3 = createItem(3, ItemRepositoryBucketSize / 5);
+        QVERIFY(bucket.canAllocateItem(item3->itemSize()));
+        QCOMPARE_LT(bucket.m_available, item3->itemSize()); // Check we'll insert into freed item
+        auto index3 = bucket.index(TestItemRequest(*item3), item3->itemSize());
+        QVERIFY(index3 > 0);
+        QVERIFY(!bucket.isEmpty());
+
+        TestItem* item4 = createItem(4, ItemRepositoryBucketSize / 5);
+        QCOMPARE_LT(bucket.m_available, item4->itemSize());
+        QVERIFY(bucket.canAllocateItem(item4->itemSize()));
+        auto index4 = bucket.index(TestItemRequest(*item4), item4->itemSize());
+        QVERIFY(index4 > 0);
+        QVERIFY(!bucket.canAllocateItem(ItemRepositoryBucketSize / 3));
+
+        bucket.deleteItem(index2, item2->hash(), repository);
+        QVERIFY(!bucket.isEmpty());
+        bucket.deleteItem(index3, item3->hash(), repository);
+        QVERIFY(!bucket.isEmpty());
+        bucket.deleteItem(index4, item4->hash(), repository);
+        QVERIFY(bucket.isEmpty());
+
+        Bucket MonsertBucket;
+        MonsertBucket.initialize(2);
+        QVERIFY(MonsertBucket.isEmpty());
+        TestItem* monsterItem = createItem(1, Bucket::DataSize * 2);
+        auto monsertIndex = MonsertBucket.index(TestItemRequest(*monsterItem), monsterItem->itemSize());
+        QVERIFY(!MonsertBucket.isEmpty());
+        QVERIFY(!MonsertBucket.canAllocateItem(5));
+        MonsertBucket.deleteItem(monsertIndex, monsterItem->hash(), repository);
+        QVERIFY(MonsertBucket.isEmpty());
+    }
 };
 
 #include "test_itemrepositorybucket.moc"
