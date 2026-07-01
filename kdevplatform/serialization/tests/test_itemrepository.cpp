@@ -659,6 +659,42 @@ private Q_SLOTS:
                                    return repository.compareFreeSpaceBucketsIndex(left, right) == -1;
                                }));
     }
+
+    void testModuloClash(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("PermissiveModulo"), &mutex);
+
+        const uint bucketHashSize = decltype(repository)::bucketHashSize;
+        const uint nextBucketHashSize = decltype(repository)::MyBucket::NextBucketHashSize;
+        auto bucketNumberForIndex = [](const uint index) {
+            return index >> 16;
+        };
+
+        const uint clashValue = 2;
+
+        // Choose sizes that ensure that the items fit in the desired buckets
+        const uint bigItemSize = ItemRepositoryBucketSize * 0.55 - 1;
+        const uint smallItemSize = ItemRepositoryBucketSize * 0.25 - 1;
+
+        // Will get placed in bucket 1 (bucket zero is invalid), so the root bucket table at position 'clashValue' will be '1'
+        // "2"
+        const TestItemPtr firstChainFirstLink(createItem(clashValue, bigItemSize));
+        const uint firstChainFirstLinkIndex = repository.index(*firstChainFirstLink);
+        QCOMPARE(bucketNumberForIndex(firstChainFirstLinkIndex), 1u);
+
+        // Will also get placed in bucket 1, so root bucket table at position 'nextBucketHashSize + clashValue' will be '1'
+        // "6"
+        const TestItemPtr secondChainFirstLink(createItem(nextBucketHashSize + clashValue, smallItemSize));
+        const uint secondChainFirstLinkIndex = repository.index(*secondChainFirstLink);
+        QCOMPARE(bucketNumberForIndex(secondChainFirstLinkIndex), 1u);
+
+        QCOMPARE(repository.m_firstBucketForHash[clashValue], 1);
+        QCOMPARE(repository.m_firstBucketForHash[nextBucketHashSize + clashValue], 1);
+
+        repository.deleteItem(secondChainFirstLinkIndex);
+        QCOMPARE(repository.m_firstBucketForHash[clashValue], 1);
+        QCOMPARE(repository.m_firstBucketForHash[nextBucketHashSize + clashValue], 0);
+    }
 };
 
 #include "test_itemrepository.moc"
