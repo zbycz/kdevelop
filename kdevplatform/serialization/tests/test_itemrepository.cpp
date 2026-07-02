@@ -303,6 +303,77 @@ private Q_SLOTS:
         QVERIFY(stats.freeSpaceInBuckets < stats.usedSpaceForBuckets); // < 20% free space
     }
 
+    void testFirstBucketForHashChainModuloIndependence()
+    {
+        /**
+         * Regression test for the m_firstBucketForHash / m_nextBucketHash modulo
+         * invariant.
+         *
+         * The repository's m_firstBucketForHash[hash % bucketHashSize] selects the
+         * first bucket for a given hash; ItemRepository::walkBucketChain() then follows
+         * Bucket::m_nextBucketHash[hash % NextBucketHashSize] inside each bucket. Both
+         * hashtables must agree on which "hash slot" the chain belongs to.
+         *
+         * That property only holds when bucketHashSize is a multiple of
+         * NextBucketHashSize. In production it is, because NextBucketHashSize equals
+         * ObjectMapSize (Bucket pins this with a static_assert) and bucketHashSize is
+         * rounded down to a multiple of ObjectMapSize. This test pins the second part
+         * of the invariant at runtime: pick two hashes that share an
+         * m_firstBucketForHash slot, insert both, and verify that findIndex() still
+         * resolves each of them after a delete-and-reinsert roundtrip on the second
+         * item.
+         *
+         * If a future change ever makes bucketHashSize no longer a multiple of
+         * NextBucketHashSize, the chain will be mis-walked and the second findIndex()
+         * call will return 0.
+         */
+        using DefaultRepo = ItemRepository<TestItem, TestItemRequest>;
+
+        // Compile-time invariant lives in Bucket (static_assert). Re-check it at
+        // runtime so the test fails loud and clear if the assertion is ever relaxed.
+        QCOMPARE(DefaultRepo::MyBucket::NextBucketHashSize, DefaultRepo::MyBucket::ObjectMapSize);
+        QVERIFY(DefaultRepo::bucketHashSize % DefaultRepo::MyBucket::ObjectMapSize == 0);
+
+        QMutex mutex;
+        DefaultRepo repository(QStringLiteral("TestItemRepositoryModuloMismatch"), &mutex);
+
+        // Two hashes that differ by exactly one bucketHashSize land in the same
+        // m_firstBucketForHash slot. With ObjectMapSize dividing bucketHashSize, they
+        // also land in the same m_nextBucketHash slot, so the bucket chain built by
+        // index() stays readable by walkBucketChain(). If the divisor ever stops
+        // dividing, walkBucketChain() reads the wrong m_nextBucketHash slot and the
+        // chain is lost.
+        const uint firstHash = 1;
+        const uint secondHash = 1 + repository.bucketHashSize;
+
+        QCOMPARE(secondHash % repository.bucketHashSize, firstHash % repository.bucketHashSize);
+
+        TestItemPtr firstItem(createItem(firstHash, /*size=*/200));
+        TestItemPtr secondItem(createItem(secondHash, /*size=*/200));
+
+        const uint firstIndex = repository.index(TestItemRequest(*firstItem));
+        QCOMPARE_NE(firstIndex, 0u);
+
+        const uint secondIndex = repository.index(TestItemRequest(*secondItem));
+        QCOMPARE_NE(secondIndex, 0u);
+        QVERIFY(secondIndex != firstIndex);
+
+        // Both items must be reachable: walkBucketChain() must agree with
+        // m_firstBucketForHash on which "hash slot" each item belongs to.
+        QCOMPARE(repository.findIndex(TestItemRequest(*firstItem)), firstIndex);
+        QCOMPARE(repository.findIndex(TestItemRequest(*secondItem)), secondIndex);
+
+        // After deleting and re-inserting the second item, the chain is rebuilt by
+        // deleteItem() (which writes back into m_firstBucketForHash) and index() (which
+        // appends a bucket via setNextBucketForHash). A modulo mismatch between the two
+        // hashtables would make the rebuilt chain unreadable through m_firstBucketForHash.
+        repository.deleteItem(secondIndex);
+        QCOMPARE(repository.findIndex(TestItemRequest(*secondItem)), 0u);
+        const uint secondIndexAfterReinsert = repository.index(TestItemRequest(*secondItem));
+        QCOMPARE_NE(secondIndexAfterReinsert, 0u);
+        QCOMPARE(repository.findIndex(TestItemRequest(*secondItem)), secondIndexAfterReinsert);
+    }
+
     void testItemRepositoryTorture()
     {
         /**
