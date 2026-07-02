@@ -1589,6 +1589,7 @@ public:
         }
 
         ENSURE_REACHABLE(bucket);
+        Q_ASSERT(!bucketPtr->isEmpty() || bucketPtr->noNextBuckets());
 
         if (bucketPtr->monsterBucketExtent()) {
             //Convert the monster-bucket back to multiple normal buckets, and put them into the free list
