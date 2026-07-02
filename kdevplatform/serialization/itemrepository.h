@@ -225,6 +225,18 @@ public:
     static const constexpr int NextBucketHashSize =
         bucketNextBucketHashSize<nextBucketHashSizeOverride>(ObjectMapSize);
 
+    // walkBucketChain() reads m_nextBucketHash[hash % NextBucketHashSize] while the
+    // repository's m_firstBucketForHash is selected with hash % bucketHashSize. The two
+    // lookups only agree on which "hash slot" a chain belongs to when NextBucketHashSize
+    // equals ObjectMapSize - that is the invariant ItemRepository relies on when it
+    // rounds bucketHashSize down to a multiple of ObjectMapSize. Pin it here so a
+    // future refactor cannot break the contract silently.
+    static_assert(NextBucketHashSize == ObjectMapSize,
+                  "Bucket::NextBucketHashSize must equal ObjectMapSize; otherwise "
+                  "ItemRepository::walkBucketChain() can read a different m_nextBucketHash "
+                  "slot than the one m_firstBucketForHash chained the bucket into, which "
+                  "loses or corrupts items in the bucket chain. Keep the two in sync.");
+
     static const constexpr int DataSize = sizeof(char) + sizeof(unsigned int) * 3 + ItemRepositoryBucketSize
         + sizeof(ItemId) * (ObjectMapSize) + sizeof(BucketId) * NextBucketHashSize
         + sizeof(short unsigned int);
