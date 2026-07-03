@@ -187,7 +187,17 @@ using BucketId = std::uint16_t;
  * allocated that is larger than that, a "monster bucket" is allocated, which spans the
  * space of multiple buckets.
  */
-template <class Item, class ItemRequest, bool markForReferenceCounting, uint fixedItemSize>
+// Internal-only override used by tests to force a Bucket that breaks the
+// ObjectMapSize == NextBucketHashSize invariant. Set to a non-negative value to
+// override the default NextBucketHashSize. Any override is rejected by the
+// static_assert below, so production code is unaffected.
+template <int override = -1>
+constexpr int bucketNextBucketHashSize(int objectMapSize)
+{
+    return override < 0 ? objectMapSize : override;
+}
+
+template <class Item, class ItemRequest, bool markForReferenceCounting, uint fixedItemSize, int nextBucketHashSizeOverride = -1>
 class Bucket
 {
     using FreeItemPayload = unsigned short;
@@ -212,7 +222,20 @@ public:
     static const constexpr int MinFreeSizeForReuse = ItemRepositoryBucketSize / 20;
 
     //Affects the average count of bucket-chains that need to be walked in ItemRepository::index. Must be a multiple of ObjectMapSize
-    static const constexpr int NextBucketHashSize = ObjectMapSize;
+    static const constexpr int NextBucketHashSize =
+        bucketNextBucketHashSize<nextBucketHashSizeOverride>(ObjectMapSize);
+
+    // walkBucketChain() reads m_nextBucketHash[hash % NextBucketHashSize] while the
+    // repository's m_firstBucketForHash is selected with hash % bucketHashSize. The two
+    // lookups only agree on which "hash slot" a chain belongs to when NextBucketHashSize
+    // equals ObjectMapSize - that is the invariant ItemRepository relies on when it
+    // rounds bucketHashSize down to a multiple of ObjectMapSize. Pin it here so a
+    // future refactor cannot break the contract silently.
+    static_assert(NextBucketHashSize == ObjectMapSize,
+                  "Bucket::NextBucketHashSize must equal ObjectMapSize; otherwise "
+                  "ItemRepository::walkBucketChain() can read a different m_nextBucketHash "
+                  "slot than the one m_firstBucketForHash chained the bucket into, which "
+                  "loses or corrupts items in the bucket chain. Keep the two in sync.");
 
     static const constexpr int DataSize = sizeof(char) + sizeof(unsigned int) * 3 + ItemRepositoryBucketSize
         + sizeof(ItemId) * (ObjectMapSize) + sizeof(BucketId) * NextBucketHashSize
@@ -1235,10 +1258,11 @@ struct ItemRepositoryStatistics {
  */
 
 template <class Item, class ItemRequest, bool markForReferenceCounting = true, typename Mutex = QMutex,
-          uint fixedItemSize = 0, unsigned int targetBucketHashSize = 524288 * 2>
+          uint fixedItemSize = 0, unsigned int targetBucketHashSize = 524288 * 2,
+          int nextBucketHashSizeOverride = -1>
 class ItemRepository : public AbstractItemRepository
 {
-    using MyBucket = Bucket<Item, ItemRequest, markForReferenceCounting, fixedItemSize>;
+    using MyBucket = Bucket<Item, ItemRequest, markForReferenceCounting, fixedItemSize, nextBucketHashSizeOverride>;
 
     //Must be a multiple of Bucket::ObjectMapSize, so Bucket::hasClashingItem can be computed
     //Must also be a multiple of Bucket::NextBucketHashSize, for the same reason.(Currently those are same)
