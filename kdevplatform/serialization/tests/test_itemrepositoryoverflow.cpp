@@ -123,23 +123,11 @@ private Q_SLOTS:
 
         QCOMPARE(repository.m_freeSpaceBuckets.size(), 10);
 
-        {
-            // After freeing the last monster bucket, m_currentBucket points to the last bucket.
-            // A forceful attempt to insert is performed (not checking isEmpty(), nor canAllocate())
-            // which succeeds.
-            // Remove this insertion when reuse of empty buckets is fixed.
-            TestItemPtr item(createItem(i++, ItemRepositoryBucketSize - additionalSpace - 1));
-            repository.index(TestItemRequest(*item));
-        }
-
-        // insert ItemRepositoryBucketLinearGrowthFactor (10 ) items to fill buckets emptied by removing the monster bucket
-        // Currently fails because reuse of empty buckets is broken.
+        // insert ItemRepositoryBucketLinearGrowthFactor (10) items to fill buckets emptied by removing the monster bucket
         const int maxi = i + ItemRepositoryBucketLinearGrowthFactor;
         for (; i < maxi; ++i) {
             TestItemPtr item(createItem(i, ItemRepositoryBucketSize - additionalSpace - 1));
             int indexed = repository.index(TestItemRequest(*item));
-            // https://invent.kde.org/kdevelop/kdevelop/-/merge_requests/869 is the start of an attempt to fix this.
-            QEXPECT_FAIL("", "Reusing empty buckets for non-monsters doesn't work.", Continue);
             QCOMPARE_NE(indexed, 0);
         }
 

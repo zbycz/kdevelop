@@ -293,6 +293,20 @@ public:
         Q_ASSERT(fileMap.current() - fileMapData == DataSize - ItemRepositoryBucketSize);
     }
 
+    /// Whether the given on-disk representation contains the data of a stored bucket.
+    /// store() may write a bucket at an offset beyond the current file end, in which case
+    /// QFile::resize() zero-fills the gap. Slots of buckets that were never stored can thus
+    /// end up as zero-filled holes in the file and must not be mistaken for valid bucket data.
+    /// Valid stored bucket data is never all-zero: an empty bucket has a nonzero m_available,
+    /// and a non-empty one a nonzero object map.
+    static bool isStoredData(const char* fileMapData)
+    {
+        constexpr int metaDataSize = DataSize - ItemRepositoryBucketSize;
+        return std::any_of(fileMapData, fileMapData + metaDataSize, [](char c) {
+            return c != 0;
+        });
+    }
+
     void store(QFile* file, size_t offset)
     {
         using namespace ItemRepositoryUtils;
@@ -709,7 +723,7 @@ public:
             //Try merging the created free item to other free items around, else add it into the free list
             insertFreeItem(index);
 
-            if (m_freeItemCount == 1 && freeSize(m_largestFreeItem) + m_available == ItemRepositoryBucketSize) {
+            if (m_freeItemCount == 1 && freeSize(m_largestFreeItem) + m_available == ItemRepositoryBucketSize - AdditionalSpacePerItem) {
                 //Everything has been deleted, there is only free space left. Make the bucket empty again,
                 //so it can later also be used as a monster-bucket.
                 m_available = ItemRepositoryBucketSize;
@@ -881,6 +895,10 @@ public:
 
     bool canAllocateItem(unsigned int size) const
     {
+        // Check if there is enough contiguous available space at the end of the bucket
+        if (m_available >= size + AdditionalSpacePerItem)
+            return true;
+
         auto currentIndex = m_largestFreeItem;
         while (currentIndex) {
             short unsigned int currentFree = freeSize(currentIndex);
@@ -1563,6 +1581,10 @@ public:
                     }
                     return BucketId{};
                 });
+            // Clear our own next-bucket link for this hash if no items remain that need it
+            if (!bucketPtr->hasClashingItem(hash, MyBucket::NextBucketHashSize)) {
+                bucketPtr->setNextBucketForHash(hash, 0);
+            }
         } else if (!bucketPtr->hasClashingItem(hash, MyBucket::NextBucketHashSize)) {
             // TODO: Skip clashing items reachable from m_firstBucketForHash
             // (see note in usePermissiveModuloWhenRemovingClashLinks() test)
@@ -1572,6 +1594,8 @@ public:
             previousBucketPtr->setNextBucketForHash(hash, bucketPtr->nextBucketForHash(hash));
 
             Q_ASSERT(m_buckets[bucketPtr->nextBucketForHash(hash)] != previousBucketPtr);
+            // Clear our own next-bucket link since this bucket is now removed from the chain
+            bucketPtr->setNextBucketForHash(hash, 0);
         }
 
         ENSURE_REACHABLE(bucket);
@@ -1587,6 +1611,20 @@ public:
                 bucketPtr->setNextBucketForHash(hash, 0);
             }
             deleteMonsterBucket(bucket);
+            // Rewind m_currentBucket past any trailing empty buckets so it points just past
+            // the last in-use bucket. This allows freed monster bucket space to be reused.
+            {
+                BucketId newCurrentBucket = m_currentBucket;
+                while (newCurrentBucket > 1) {
+                    auto* b = m_buckets[newCurrentBucket];
+                    if (!b || !b->isEmpty())
+                        break;
+                    --newCurrentBucket;
+                }
+                if (newCurrentBucket != m_currentBucket) {
+                    m_currentBucket = newCurrentBucket + 1;
+                }
+            }
         } else {
             putIntoFreeList(bucket, bucketPtr);
         }
@@ -2393,7 +2431,8 @@ private:
 
             uint offset = ((bucketNumber - 1) * MyBucket::DataSize);
             if (m_file && offset < m_fileMapSize && doMMapLoading &&
-                *reinterpret_cast<uint*>(m_fileMap + offset) == 0) {
+                *reinterpret_cast<uint*>(m_fileMap + offset) == 0 &&
+                MyBucket::isStoredData(reinterpret_cast<char*>(m_fileMap + offset))) {
 //         qDebug() << "loading bucket mmap:" << bucketNumber;
                 bucket->initializeFromMap(reinterpret_cast<char*>(m_fileMap + offset));
             } else if (m_file) {
@@ -2410,8 +2449,13 @@ private:
                     m_file->seek(offset);
                     ///FIXME: use the data here instead of copying it again in prepareChange
                     QByteArray data = m_file->read((1 + monsterBucketExtent) * MyBucket::DataSize);
-                    bucket->initializeFromMap(data.data());
-                    bucket->prepareChange();
+                    if (MyBucket::isStoredData(data.constData())) {
+                        bucket->initializeFromMap(data.data());
+                        bucket->prepareChange();
+                    } else {
+                        // a zero-filled hole in the file, i.e. this bucket was never stored
+                        bucket->initialize(0);
+                    }
                 } else {
                     bucket->initialize(0);
                 }
