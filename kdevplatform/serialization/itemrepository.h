@@ -881,6 +881,12 @@ public:
 
     bool canAllocateItem(unsigned int size) const
     {
+        // The free space at the end of the bucket can hold the item.
+        // Bucket::index() refuses to insert in the available space only in the edge case
+        // of a zero-sized item when totalSize exactly equals m_available.
+        if (m_available >= size + AdditionalSpacePerItem)
+            return true;
+
         auto currentIndex = m_largestFreeItem;
         while (currentIndex) {
             short unsigned int currentFree = freeSize(currentIndex);
