@@ -49,6 +49,12 @@
 
 #define ITEMREPOSITORY_USE_MMAP_LOADING
 
+#ifdef DEBUG_SMALL_REPO
+#define BUCKET_COUNT 1024
+#else
+#define BUCKET_COUNT 1 << 16;
+#endif
+
 //Assertion macro that prevents warnings if debugging is disabled
 //Only use it to verify values, it should not call any functions, since else the function will even be called in release mode
 #ifdef QT_NO_DEBUG
@@ -64,6 +70,7 @@
 // #define DEBUG_WRITING_EXTENTS
 
 class TestItemRepository;
+class TestItemRepositoryOverflow;
 class BenchItemRepository;
 
 namespace KDevelop {
@@ -173,7 +180,7 @@ void writeList(QIODevice* file, const QVector<T>& from)
  */
 
 const constexpr auto ItemRepositoryBucketSize = 1 << 16;
-const constexpr auto ItemRepositoryBucketLimit = 1 << 16;
+const constexpr auto ItemRepositoryBucketLimit = BUCKET_COUNT;
 const constexpr auto ItemRepositoryMaxBucketIndex =
     ItemRepositoryBucketLimit - 2; // max index is size - 1, and we reserve 0xffff
 const constexpr auto ItemRepositoryBucketLinearGrowthFactor = 10;
@@ -194,6 +201,7 @@ class Bucket
 
 public:
     using ItemId = std::uint16_t;
+    friend class ::TestItemRepository;
 
     static const constexpr unsigned short AdditionalSpacePerItem = sizeof(ItemId);
 
@@ -377,7 +385,9 @@ public:
 
     static constexpr int calculateExtentSize(int itemSize)
     {
-        itemSize -= ItemRepositoryBucketSize + AdditionalSpacePerItem;
+        itemSize -= ItemRepositoryBucketSize - AdditionalSpacePerItem;
+        if (itemSize <= 0)
+            return 0; // Fits into a single bucket
         int extents = itemSize / DataSize + 1;
         return extents;
     }
@@ -871,6 +881,12 @@ public:
 
     bool canAllocateItem(unsigned int size) const
     {
+        // The free space at the end of the bucket can hold the item.
+        // Bucket::index() refuses to insert in the available space only in the edge case
+        // of a zero-sized item when totalSize exactly equals m_available.
+        if (m_available >= size + AdditionalSpacePerItem)
+            return true;
+
         auto currentIndex = m_largestFreeItem;
         while (currentIndex) {
             short unsigned int currentFree = freeSize(currentIndex);
@@ -2607,6 +2623,7 @@ private:
     ItemRepositoryRegistry* const m_registry;
 
     friend class ::TestItemRepository;
+    friend class ::TestItemRepositoryOverflow;
     friend class ::BenchItemRepository;
 };
 

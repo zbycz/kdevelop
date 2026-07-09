@@ -1,4 +1,11 @@
+
+#define DEBUG_MONSTERBUCKETS 1
+#define DEBUG_ITEMREPOSITORY_LOADING 1
+#define DEBUG_ITEM_REACHABILITY 1
+#define DEBUG_INCORRECT_DELETE 1
+
 #include "itemrepositorytestbase.h"
+#include "itemrepositoryitem.h"
 
 #include <QTest>
 #include <QElapsedTimer>
@@ -6,11 +13,6 @@
 // enable various debug facilities in the ItemRepository code
 // make sure to keep this block on the top, to ensure the include of itemrepository.h
 // below picks it up correctly
-
-#define DEBUG_MONSTERBUCKETS 1
-#define DEBUG_ITEMREPOSITORY_LOADING 1
-#define DEBUG_ITEM_REACHABILITY 1
-#define DEBUG_INCORRECT_DELETE 1
 
 #include <serialization/indexedstring.h>
 #include <serialization/itemrepository.h>
@@ -25,112 +27,11 @@
 
 using namespace KDevelop;
 
-struct TestItem
-{
-    TestItem(uint hash, uint dataSize) : m_hash(hash)
-        , m_dataSize(dataSize)
-    {
-    }
-
-    TestItem& operator=(const TestItem& rhs) = delete;
-
-    //Every item has to implement this function, and return a valid hash.
-    //Must be exactly the same hash value as ExampleItemRequest::hash() has returned while creating the item.
-    unsigned int hash() const
-    {
-        return m_hash;
-    }
-
-    //Every item has to implement this function, and return the complete size this item takes in memory.
-    //Must be exactly the same value as ExampleItemRequest::itemSize() has returned while creating the item.
-    unsigned int itemSize() const
-    {
-        return sizeof(TestItem) + m_dataSize;
-    }
-
-    bool equals(const TestItem* rhs) const
-    {
-        return rhs->m_hash == m_hash
-               && itemSize() == rhs->itemSize()
-               && memcmp(reinterpret_cast<const char*>(this), rhs, itemSize()) == 0;
-    }
-
-    std::string_view as_string_view() const
-    {
-        return std::string_view(reinterpret_cast<const char*>(this) + sizeof(*this), m_dataSize);
-    }
-
-    uint m_hash;
-    uint m_dataSize;
-};
-
-struct TestItemRequest
-{
-    TestItem& m_item;
-    bool m_compareData;
-
-    TestItemRequest(TestItem& item, bool compareData = false)
-        : m_item(item)
-        , m_compareData(compareData)
-    {
-    }
-    enum {
-        AverageSize = 700 //This should be the approximate average size of an Item
-    };
-
-    uint hash() const
-    {
-        return m_item.hash();
-    }
-
-    //Should return the size of an item created with createItem
-    uint itemSize() const
-    {
-        return m_item.itemSize();
-    }
-
-    void createItem(TestItem* item) const
-    {
-        memcpy(reinterpret_cast<void*>(item), &m_item, m_item.itemSize());
-    }
-
-    static void destroy(TestItem* item, AbstractItemRepository&)
-    {
-        // Fill with zeros to speed up failures.
-        std::fill_n(reinterpret_cast<char*>(item), item->itemSize(), 0);
-    }
-
-    static bool persistent(const TestItem* /*item*/)
-    {
-        return true;
-    }
-
-    //Should return whether the here requested item equals the given item
-    bool equals(const TestItem* item) const
-    {
-        return hash() == item->hash() && (!m_compareData || m_item.equals(item));
-    }
-};
-
 uint smallItemsFraction = 20; //Fraction of items between 0 and 1 kb
 uint largeItemsFraction = 1; //Fraction of items between 0 and 200 kb
 uint cycles = 10000;
 uint deletionProbability = 1; //Percentual probability that a checked item is deleted. Per-cycle probability must be multiplied with checksPerCycle.
 uint checksPerCycle = 10;
-
-TestItem* createItem(uint id, uint size)
-{
-    TestItem* ret;
-    char* data = new char[size];
-    uint dataSize = size - sizeof(TestItem);
-    ret = new (data) TestItem(id, dataSize);
-
-    //Fill in same random pattern
-    for (uint a = 0; a < dataSize; ++a)
-        data[sizeof(TestItem) + a] = ( char )(a + id);
-
-    return ret;
-}
 
 template<typename Rng>
 TestItem* createRandomItem(Rng& rngsource)
@@ -151,40 +52,6 @@ TestItem* createRandomItem(Rng& rngsource)
     // Compute a hash value.
     auto hash = std::hash<std::string_view>()(std::string_view(payload, dataSize));
     return new (data) TestItem(hash, dataSize);
-}
-
-void freeItem(TestItem* ptr)
-{
-    if (!ptr)
-        return;
-    // No op, but needed for correctness.
-    ptr->~TestItem();
-    // ptr was allocated with "new char[]", so we must use delete[] (char*) to free it.
-    delete[] reinterpret_cast<char*>(ptr);
-}
-
-struct TestItemDeleter
-{
-    void operator()(TestItem* ptr)
-    {
-        freeItem(ptr);
-    }
-};
-
-using TestItemPtr = std::unique_ptr<TestItem, TestItemDeleter>;
-// Fill up repository to keep ItemRepositoryBucketLinearGrowthFactor (ie 10) buckets non-allocated
-// @returns next hash to insert
-int almostFillRepository(ItemRepository<TestItem, TestItemRequest>& repository, int additionalSpace)
-{
-    int i = 0;
-    // Two indices are reserved: 0x0 and 0xffff. Making the max number of items ItemRepositoryBucketLimit - 2
-    for (; i < ItemRepositoryBucketLimit - ItemRepositoryBucketLinearGrowthFactor - 2; ++i) {
-        //Fill up repository
-        TestItem* item = createItem(i, ItemRepositoryBucketSize - additionalSpace - 1);
-        unsigned int indexed = repository.index(TestItemRequest(*item));
-        Q_ASSERT(indexed != 0);
-    }
-    return i;
 }
 
 ///@todo Add a test where the complete content is deleted again, and make sure the result has a nice structure
@@ -272,7 +139,7 @@ private Q_SLOTS:
 #endif
                         repository.deleteItem(newIndex);
                         QVERIFY(!repository.findIndex(*realItemsById[pick]));
-                        freeItem(realItemsById[pick]);
+                        TestItem::freeItem(realItemsById[pick]);
                         realItemsById.remove(pick);
                         realItemsByIndex.remove(index);
                     }
@@ -287,7 +154,7 @@ private Q_SLOTS:
         {
             for (auto it = realItemsByIndex.constBegin(); it != realItemsByIndex.constEnd(); ++it) {
                 repository.deleteItem(it.key());
-                freeItem(it.value());
+                TestItem::freeItem(it.value());
             }
 
             realItemsById.clear();
@@ -453,131 +320,7 @@ private Q_SLOTS:
         }
 
         for (auto item : std::as_const(items)) {
-            freeItem(item);
-        }
-    }
-
-    void testOverflow()
-    {
-        QMutex mutex;
-        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("TestItemRepository"), &mutex);
-        const int additionalSpace = ItemRepository<TestItem, TestItemRequest>::MyBucket::AdditionalSpacePerItem;
-        int i = almostFillRepository(repository, additionalSpace);
-        const int maxIndex = i + ItemRepositoryBucketLinearGrowthFactor;
-        for (; i < maxIndex - 1; ++i) {
-            // insert an item exactly the size of a bucket, so we can deterministically check the index.
-            TestItemPtr item(createItem(i, ItemRepositoryBucketSize - additionalSpace - 1));
-            unsigned int indexed = repository.index(TestItemRequest(*item));
-            QCOMPARE_NE(indexed, 0);
-        }
-
-        // Insert last item
-        TestItemPtr item(createItem(i, ItemRepositoryBucketSize - additionalSpace - 1));
-        unsigned int indexed = repository.index(TestItemRequest(*item));
-        QCOMPARE_NE(indexed, 0);
-
-        // This insertion will fail
-        item.reset(createItem(i++, ItemRepositoryBucketSize - additionalSpace - 1));
-        indexed = repository.index(TestItemRequest(*item));
-        QCOMPARE_NE(indexed, 0);
-    }
-
-    void testMonsterOverflow()
-    {
-        QMutex mutex;
-        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("TestItemRepository"), &mutex);
-        for (int i = 0; i < ItemRepositoryBucketLimit / 2 + 3; ++i) {
-            // insert an item that requires a monster bucket consisting of 2 buckets
-            TestItemPtr item(createItem(i, ItemRepositoryBucketSize * 1.5));
-            unsigned int indexed = repository.index(TestItemRequest(*item));
-
-            if (i >= (ItemRepositoryBucketLimit - 2) / 2) {
-                QCOMPARE(indexed, 0);
-            } else {
-                QCOMPARE_NE(indexed, 0);
-            }
-        }
-    }
-
-    void testLastBucketIsMonsterInsertFail()
-    {
-        QMutex mutex;
-        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("TestItemRepository"), &mutex);
-        const int additionalSpace = ItemRepository<TestItem, TestItemRequest>::MyBucket::AdditionalSpacePerItem;
-
-        int i = almostFillRepository(repository, additionalSpace);
-        // Attempt to insert a monster bucket that is one bigger than what can be inserted
-        TestItemPtr item(
-            createItem(i, ItemRepositoryBucketSize * (ItemRepositoryBucketLinearGrowthFactor + 1) - additionalSpace));
-        unsigned int indexed = repository.index(TestItemRequest(*item));
-        QCOMPARE(indexed, 0);
-    }
-
-    void testLastBucketIsMonsterInsertSuccess()
-    {
-        QMutex mutex;
-        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("TestItemRepository"), &mutex);
-        const int additionalSpace = ItemRepository<TestItem, TestItemRequest>::MyBucket::AdditionalSpacePerItem;
-        int i = almostFillRepository(repository, additionalSpace);
-        // Insert monster bucket that fills all remaining space.
-        int indexedMonster = 0;
-        {
-            TestItemPtr item(
-                createItem(i++, ItemRepositoryBucketSize * (ItemRepositoryBucketLinearGrowthFactor)-additionalSpace));
-            indexedMonster = repository.index(TestItemRequest(*item));
-            QCOMPARE_NE(indexedMonster, 0);
-        }
-
-        {
-            // Check nothing more can be inserted
-            //Normal item
-            TestItemPtr item(createItem(i, ItemRepositoryBucketSize - additionalSpace - 1));
-            int indexed = repository.index(TestItemRequest(*item));
-            QCOMPARE(indexed, 0);
-
-            // Monster item
-            TestItemPtr item4(createItem(i++, ItemRepositoryBucketSize * (ItemRepositoryBucketLinearGrowthFactor)
-                                        - additionalSpace - 1));
-            indexed = repository.index(TestItemRequest(*item4));
-            QCOMPARE(indexed, 0);
-        }
-
-        repository.deleteItem(indexedMonster);
-
-        QCOMPARE(repository.m_freeSpaceBuckets.size(), 10);
-
-        {
-            // After freeing the last monster bucket, m_currentBucket points to the last bucket.
-            // A forceful attempt to insert is performed (not checking isEmpty(), nor canAllocate())
-            // which succeeds.
-            // Remove this insertion when reuse of empty buckets is fixed.
-            TestItemPtr item(createItem(i++, ItemRepositoryBucketSize - additionalSpace - 1));
-            repository.index(TestItemRequest(*item));
-        }
-
-        // insert ItemRepositoryBucketLinearGrowthFactor (10 ) items to fill buckets emptied by removing the monster bucket
-        // Currently fails because reuse of empty buckets is broken.
-        const int maxi = i + ItemRepositoryBucketLinearGrowthFactor;
-        for (; i < maxi; ++i) {
-            TestItemPtr item(createItem(i, ItemRepositoryBucketSize - additionalSpace - 1));
-            int indexed = repository.index(TestItemRequest(*item));
-            // https://invent.kde.org/kdevelop/kdevelop/-/merge_requests/869 is the start of an attempt to fix this.
-            QEXPECT_FAIL("", "Reusing empty buckets for non-monsters doesn't work.", Continue);
-            QCOMPARE_NE(indexed, 0);
-        }
-
-        //Repository is full again
-        {
-            TestItemPtr item(createItem(i++, ItemRepositoryBucketSize - additionalSpace - 1));
-            int indexed = repository.index(TestItemRequest(*item));
-            QCOMPARE(indexed, 0);
-        }
-
-        {
-            TestItemPtr item4(createItem(i++, ItemRepositoryBucketSize * (ItemRepositoryBucketLinearGrowthFactor)
-                             - additionalSpace - 1));
-            indexedMonster = repository.index(TestItemRequest(*item4));
-            QCOMPARE(indexedMonster, 0);
+            TestItem::freeItem(item);
         }
     }
 
@@ -915,6 +658,412 @@ private Q_SLOTS:
                                [&](BucketId left, BucketId right) {
                                    return repository.compareFreeSpaceBucketsIndex(left, right) == -1;
                                }));
+    }
+
+    void testModuloClash(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("PermissiveModulo"), &mutex);
+
+        const uint bucketHashSize = decltype(repository)::bucketHashSize;
+        const uint nextBucketHashSize = decltype(repository)::MyBucket::NextBucketHashSize;
+        auto bucketNumberForIndex = [](const uint index) {
+            return index >> 16;
+        };
+
+        const uint clashValue = 2;
+
+        // Choose sizes that ensure that the items fit in the desired buckets
+        const uint bigItemSize = ItemRepositoryBucketSize * 0.55 - 1;
+        const uint smallItemSize = ItemRepositoryBucketSize * 0.25 - 1;
+
+        // Will get placed in bucket 1 (bucket zero is invalid), so the root bucket table at position 'clashValue' will be '1'
+        // "2"
+        const TestItemPtr firstChainFirstLink(createItem(clashValue, bigItemSize));
+        const uint firstChainFirstLinkIndex = repository.index(*firstChainFirstLink);
+        QCOMPARE(bucketNumberForIndex(firstChainFirstLinkIndex), 1u);
+
+        // Will also get placed in bucket 1, so root bucket table at position 'nextBucketHashSize + clashValue' will be '1'
+        // "6"
+        const TestItemPtr secondChainFirstLink(createItem(nextBucketHashSize + clashValue, smallItemSize));
+        const uint secondChainFirstLinkIndex = repository.index(*secondChainFirstLink);
+        QCOMPARE(bucketNumberForIndex(secondChainFirstLinkIndex), 1u);
+
+        QCOMPARE(repository.m_firstBucketForHash[clashValue], 1);
+        QCOMPARE(repository.m_firstBucketForHash[nextBucketHashSize + clashValue], 1);
+
+        repository.deleteItem(secondChainFirstLinkIndex);
+        QCOMPARE(repository.m_firstBucketForHash[clashValue], 1);
+        QCOMPARE(repository.m_firstBucketForHash[nextBucketHashSize + clashValue], 0);
+    }
+
+    void testMonsterReuse(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("ordering"), &mutex);
+
+
+        TestItemPtr monsterItem1(
+            createItem(1, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster1 = repository.index(TestItemRequest(*monsterItem1));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster1);
+        QCOMPARE_EQ(bucket, 1);
+        }
+
+
+        TestItemPtr item(createItem(2, 30));
+        auto index1 = repository.index(TestItemRequest(*item));
+        {
+        auto [bucket, item ] = repository.parseIndex(index1);
+        QCOMPARE_EQ(bucket, 3);
+        }
+
+
+        TestItemPtr MonsterItem2(
+            createItem(3, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster2 = repository.index(TestItemRequest(*MonsterItem2));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster2);
+        QCOMPARE_EQ(bucket, 4);
+        }
+        QCOMPARE(repository.m_currentBucket, 4);
+
+        TestItemPtr MonsterItem3(
+            createItem(4, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster3 = repository.index(TestItemRequest(*MonsterItem3));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster3);
+        QCOMPARE_EQ(bucket, 6);
+        }
+
+        {
+        // Free space must contain buckets 1 and 2
+        const QList<BucketId> check = { 3, 1, 2, 8, 9};
+        repository.deleteItem(indexedMonster1);
+        QCOMPARE (repository.m_freeSpaceBuckets, check);
+        }
+        QCOMPARE(repository.m_currentBucket, 6);
+
+        // Check reuse of buckets 1 & 2
+        TestItemPtr item2(
+            createItem(6, ItemRepositoryBucketSize -30 ));
+        auto index2 = repository.index(TestItemRequest(*item2));
+        {
+        auto [bucket, item ] = repository.parseIndex(index2);
+        QCOMPARE_EQ(bucket, 1);
+        }
+        TestItemPtr item3(
+            createItem(7, ItemRepositoryBucketSize -30 ));
+        auto index3 = repository.index(TestItemRequest(*item3));
+        {
+        auto [bucket, item ] = repository.parseIndex(index3);
+        QCOMPARE_EQ(bucket, 2);
+        }
+
+        repository.deleteItem(indexedMonster2);
+        QCOMPARE(repository.m_currentBucket, 6);
+
+        repository.deleteItem(indexedMonster3);
+        QCOMPARE(repository.m_currentBucket, 4);
+    }
+
+    void testReuseWithClashes(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("ordering"), &mutex);
+
+        auto checkClashingBuckets = [&repository](int hash, QList<BucketId> buckets) -> bool {
+            // Check we've filled buckets with clashing items
+
+            // invert the meaning of the return value
+            return !repository.walkBucketChain(hash, [&](BucketId id, auto bucketPtr) -> bool {
+                if (buckets.front() != id)
+                    return true; // Early exit from walkBucketChain
+                buckets.pop_front();
+                return false;
+                // Default initialized bool is false, rely on that in walkBucketChain fall off. Means success
+            });
+        };
+
+        QList<unsigned int> clashing_items;
+        for (int i = 0; i < 6; ++i ){
+        TestItemPtr item1(
+            createItem(1, ItemRepositoryBucketSize / 2 - 30 - i ));
+        auto index = repository.index(TestItemRequest(*item1, true));
+        clashing_items << index;
+        }
+        QVERIFY(checkClashingBuckets(1, {1,2,3}));
+
+
+        TestItemPtr monsterItem1(
+            createItem(2, ItemRepositoryBucketSize * 2 ));
+        auto indexedMonster1 = repository.index(TestItemRequest(*monsterItem1, true));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster1);
+        QCOMPARE_EQ(bucket, 4);
+        }
+        QVERIFY(checkClashingBuckets(2, {4}));
+
+        for (int i = 0; i < 4; ++i){
+            repository.deleteItem(clashing_items[i]);
+        }
+        QVERIFY(repository.m_buckets[1]->isEmpty());
+        QVERIFY(repository.m_buckets[2]->isEmpty());
+        QCOMPARE_EQ(repository.m_firstBucketForHash[1], 3);
+        QVERIFY(checkClashingBuckets(1, {3}));
+
+        TestItemPtr monsterItem2(
+            createItem(2, ItemRepositoryBucketSize * 2 + 2 ));
+        auto indexedMonster2 = repository.index(TestItemRequest(*monsterItem2, true));
+        {
+        auto [bucket, item ] = repository.parseIndex(indexedMonster2);
+        QCOMPARE_EQ(bucket, 1);
+        }
+
+        QVERIFY(checkClashingBuckets(2, {4, 1}));
+
+        repository.deleteItem(indexedMonster1);
+
+        QCOMPARE_EQ(repository.findIndex(*monsterItem2), indexedMonster2);
+        QVERIFY(checkClashingBuckets(2, {1}));
+    }
+
+    void testDeletionChangeRoot(){
+
+        // This test is special : it creates a very specific bucket chain manually, bypassing the index() method.
+        // This is to ensure that the deletion case is handled even if the insertion or chaining logic changes.
+        // Also I didn't figure out how to force these situations through index(),
+        // but the torture test confirms it sometimes happens.
+
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("deletion"), &mutex);
+
+        auto bucket_1 = repository.bucketForIndex(1);
+        Q_ASSERT(bucket_1);
+        TestItemPtr Item1(
+            createItem(4, ItemRepositoryBucketSize /  2 ));
+        auto itemIndex1 = bucket_1->index(TestItemRequest(*Item1), Item1->itemSize());
+        auto index1 = repository.createIndex(1, itemIndex1);
+        repository.m_firstBucketForHash[4] = 1;
+
+        auto bucket_2 = repository.bucketForIndex(2);
+        Q_ASSERT(bucket_2);
+        TestItemPtr Item2(
+            createItem(4, ItemRepositoryBucketSize /  2  - 5 ));
+        auto itemIndex2 = bucket_2->index(TestItemRequest(*Item2), Item2->itemSize());
+        auto index2 = repository.createIndex(2, itemIndex2);
+        bucket_1->setNextBucketForHash(Item2->hash(), 2);
+
+        repository.deleteItem(index1);
+        QVERIFY(bucket_1->noNextBuckets());
+
+        auto itemIndex1_1 = bucket_1->index(TestItemRequest(*Item1), Item1->itemSize());
+        QCOMPARE_EQ(itemIndex1_1, itemIndex1);
+        repository.m_firstBucketForHash[4] = 1;
+
+        TestItemPtr Item3(
+            createItem(decltype(repository)::MyBucket::NextBucketHashSize + 4, ItemRepositoryBucketSize /  2  - 7 ));
+        auto itemIndex3 = bucket_2->index(TestItemRequest(*Item3), Item3->itemSize());
+        auto index3 = repository.createIndex(2, itemIndex3);
+
+        bucket_1->setNextBucketForHash(Item3->hash(), 2);
+        repository.m_firstBucketForHash[Item3->hash()] = 2;
+
+        repository.deleteItem(index1);
+        QVERIFY(bucket_1->noNextBuckets());
+        QCOMPARE_EQ(repository.m_firstBucketForHash[4], 2);
+        QCOMPARE_EQ(repository.m_firstBucketForHash[Item3->hash()], 2);
+
+        repository.deleteItem(index2);
+        repository.deleteItem(index3);
+    }
+
+    void testDeletionRemoveMiddleLink(){
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("deletion2"), &mutex);
+        auto bucket_1 = repository.bucketForIndex(1);
+        Q_ASSERT(bucket_1);
+        TestItemPtr Item1(
+            createItem(4, ItemRepositoryBucketSize /  2 ));
+        auto itemIndex1 = bucket_1->index(TestItemRequest(*Item1), Item1->itemSize());
+        auto index1 = repository.createIndex(1, itemIndex1);
+        repository.m_firstBucketForHash[4] = 1;
+
+        auto bucket_2 = repository.bucketForIndex(2);
+        Q_ASSERT(bucket_2);
+        TestItemPtr Item2(
+            createItem(4, ItemRepositoryBucketSize /  2  - 5 ));
+        auto itemIndex2 = bucket_2->index(TestItemRequest(*Item2), Item2->itemSize());
+        auto index2 = repository.createIndex(2, itemIndex2);
+        bucket_1->setNextBucketForHash(Item2->hash(), 2);
+
+        auto bucket_3 = repository.bucketForIndex(3);
+        TestItemPtr Item3(
+            createItem(4, ItemRepositoryBucketSize /  2  - 4 ));
+        auto itemIndex3 = bucket_3->index(TestItemRequest(*Item3), Item3->itemSize());
+        auto index3 = repository.createIndex(3, itemIndex3);
+        bucket_2->setNextBucketForHash(Item3->hash(), 3);
+
+        // Now we have a chain:
+        // root[4] -> Bucket1 [4] -> Bucket2[4] -> Bucket3
+        // Remove item from Bucket2, and check new chain is:
+        // root[4] -> Bucket1 [4] -> Bucket3
+
+        repository.deleteItem(index2);
+        QVERIFY(bucket_2->isEmpty());
+        QVERIFY(bucket_2->noNextBuckets());
+        QCOMPARE_EQ(bucket_1->nextBucketForHash(Item3->hash()), 3);
+        QVERIFY(repository.findItem(TestItemRequest(*Item1, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item3, true)));
+    }
+
+    void testDeletionRemoveMiddleLinkPermissiveModulo(){
+
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("deletion3"), &mutex);
+        constexpr uint NBH =  decltype(repository)::MyBucket::NextBucketHashSize;
+
+        auto bucket_1 = repository.bucketForIndex(1);
+        Q_ASSERT(bucket_1);
+        TestItemPtr Item1(
+            createItem(4, ItemRepositoryBucketSize /  2 ));
+        auto itemIndex1 = bucket_1->index(TestItemRequest(*Item1), Item1->itemSize());
+        auto index1 = repository.createIndex(1, itemIndex1);
+        repository.m_firstBucketForHash[4] = 1;
+
+        TestItemPtr Item2(
+            createItem( NBH + 4, ItemRepositoryBucketSize /  2  - 5 ));
+        auto itemIndex2 = bucket_1->index(TestItemRequest(*Item2), Item2->itemSize());
+        auto index2 = repository.createIndex(1, itemIndex2);
+        repository.m_firstBucketForHash[Item2->hash()] = 1;
+
+        auto bucket_2 = repository.bucketForIndex(2);
+        Q_ASSERT(bucket_2);
+        TestItemPtr Item3(
+            createItem( NBH + 4, ItemRepositoryBucketSize /  2  - 3 ));
+        auto itemIndex3 = bucket_2->index(TestItemRequest(*Item3), Item3->itemSize());
+        auto index3 = repository.createIndex(2, itemIndex3);
+        bucket_1->setNextBucketForHash(Item3->hash(), 2);
+
+        auto bucket_3 = repository.bucketForIndex(3);
+        TestItemPtr Item4(
+            createItem(4, ItemRepositoryBucketSize /  2  - 2 ));
+        auto itemIndex4 = bucket_3->index(TestItemRequest(*Item4), Item4->itemSize());
+        auto index4 = repository.createIndex(3, itemIndex4);
+        bucket_2->setNextBucketForHash(Item4->hash(), 3);
+        TestItemPtr Item5(
+            createItem(NBH + 4, ItemRepositoryBucketSize /  2  - 10 ));
+        auto itemIndex5 = bucket_3->index(TestItemRequest(*Item5, true), Item5->itemSize());
+        auto index5 = repository.createIndex(3, itemIndex5);
+        bucket_2->setNextBucketForHash(Item5->hash(), 3);
+
+        // Now we have chains:
+        // root[4] -> Bucket1 [4] -> Bucket3
+        //              index1        index4
+        // root[NBH + 4] ->  Bucket1[4] -> Bucket2[4] -> Bucket3
+        //                    index2        index3        index5
+
+        // Remove index3 from Bucket2, and check new chains are:
+        // root[4] -> Bucket1 [4] -> Bucket3
+        // root[NBH + 4] ->  Bucket1[4] -> Bucket3
+        //                     index2       index5
+
+        repository.deleteItem(index3);
+        QVERIFY(bucket_2->isEmpty());
+        QVERIFY(bucket_2->noNextBuckets());
+        QCOMPARE_NE(Item1->hash(), Item2->hash());
+        QCOMPARE_EQ(repository.m_firstBucketForHash[Item1->hash()], 1);
+        QCOMPARE_EQ(repository.m_firstBucketForHash[Item2->hash()], 1);
+        QCOMPARE_EQ(bucket_1->nextBucketForHash(Item4->hash()), 3);
+        QCOMPARE_EQ(bucket_1->nextBucketForHash(Item2->hash()), 3);
+        QVERIFY(repository.findItem(TestItemRequest(*Item1, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item2, true)));
+        QVERIFY(!repository.findItem(TestItemRequest(*Item3, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item4, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item5, true)));
+    }
+
+    void testDeletionKeepMiddleLinkPermissiveModulo(){
+
+        QMutex mutex;
+        ItemRepository<TestItem, TestItemRequest> repository(QStringLiteral("deletion3"), &mutex);
+        constexpr uint NBH =  decltype(repository)::MyBucket::NextBucketHashSize;
+
+        auto bucket_1 = repository.bucketForIndex(1);
+        Q_ASSERT(bucket_1);
+        TestItemPtr Item1(
+            createItem(4, ItemRepositoryBucketSize /  2 ));
+        auto itemIndex1 = bucket_1->index(TestItemRequest(*Item1), Item1->itemSize());
+        auto index1 = repository.createIndex(1, itemIndex1);
+        repository.m_firstBucketForHash[4] = 1;
+
+        TestItemPtr Item2(
+            createItem( NBH + 4, ItemRepositoryBucketSize /  2  - 15 ));
+        auto itemIndex2 = bucket_1->index(TestItemRequest(*Item2), Item2->itemSize());
+        auto index2 = repository.createIndex(1, itemIndex2);
+        repository.m_firstBucketForHash[Item2->hash()] = 1;
+
+        auto bucket_2 = repository.bucketForIndex(2);
+        Q_ASSERT(bucket_2);
+        TestItemPtr Item4(
+            createItem( NBH + 4, ItemRepositoryBucketSize /  2  - 13 ));
+        auto itemIndex4 = bucket_2->index(TestItemRequest(*Item4), Item4->itemSize());
+        auto index4 = repository.createIndex(2, itemIndex4);
+        bucket_1->setNextBucketForHash(Item4->hash(), 2);
+        TestItemPtr Item5(
+            createItem( NBH*2 + 4, ItemRepositoryBucketSize /  2  - 14 ));
+        auto itemIndex5 = bucket_2->index(TestItemRequest(*Item5), Item5->itemSize());
+        auto index5 = repository.createIndex(2, itemIndex5);
+        repository.m_firstBucketForHash[Item5->hash()] = 2;
+
+        auto bucket_3 = repository.bucketForIndex(3);
+        TestItemPtr Item6(
+            createItem(4, ItemRepositoryBucketSize /  4  - 14));
+        auto itemIndex6 = bucket_3->index(TestItemRequest(*Item6), Item6->itemSize());
+        auto index6 = repository.createIndex(3, itemIndex5);
+        bucket_2->setNextBucketForHash(Item6->hash(), 3);
+        TestItemPtr Item7(
+            createItem(NBH + 4, ItemRepositoryBucketSize /  4  - 16 ));
+        auto itemIndex7 = bucket_3->index(TestItemRequest(*Item7), Item7->itemSize());
+        auto index7 = repository.createIndex(3, itemIndex7);
+        bucket_2->setNextBucketForHash(Item7->hash(), 3);
+        TestItemPtr Item8(
+            createItem(NBH *2 + 4, ItemRepositoryBucketSize /  4  - 17 ));
+        auto itemIndex8 = bucket_3->index(TestItemRequest(*Item8), Item8->itemSize());
+        auto index8 = repository.createIndex(3, itemIndex8);
+        bucket_2->setNextBucketForHash(Item8->hash(), 3);
+        QVERIFY(repository.findItem(TestItemRequest(*Item8, true)));
+
+        // Now we have chains:
+        // root[4] -> Bucket1 [4] -> Bucket3
+        //              index1        index6
+        // root[NBH + 4] ->  Bucket1[4] -> Bucket2[4] -> Bucket3
+        //                    index2        index4        index7
+        // root[NBH*2 + 4] ->  Bucket2[4] -> Bucket3
+        //                      index5        index8
+        //
+        // Remove index4 from Bucket2,
+        // Bucket2[4] -> Bucket3 should still be valid.
+
+
+        repository.deleteItem(index4);
+        QVERIFY(!bucket_2->isEmpty());
+        QVERIFY(!bucket_2->noNextBuckets());
+        QCOMPARE_EQ(bucket_2->nextBucketForHash(4), 3);
+        QCOMPARE_NE(Item1->hash(), Item2->hash());
+        QCOMPARE_EQ(repository.m_firstBucketForHash[Item1->hash()], 1);
+        QCOMPARE_EQ(repository.m_firstBucketForHash[Item2->hash()], 1);
+        QCOMPARE_EQ(repository.m_firstBucketForHash[Item5->hash()], 2);
+        QCOMPARE_EQ(bucket_1->nextBucketForHash(Item1->hash()), 2);
+        QCOMPARE_EQ(bucket_1->nextBucketForHash(Item5->hash()), 2);
+        QVERIFY(repository.findItem(TestItemRequest(*Item1, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item2, true)));
+        QVERIFY(!repository.findItem(TestItemRequest(*Item4, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item5, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item6, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item7, true)));
+        QVERIFY(repository.findItem(TestItemRequest(*Item8, true)));
+
+
+        // Now remove index5 from bucket2, and check that Bucket1[4] -> Bucket3
     }
 };
 
